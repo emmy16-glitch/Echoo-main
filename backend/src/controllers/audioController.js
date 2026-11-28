@@ -12,6 +12,7 @@ import Follow from '../models/Follow.js';
 import User from '../models/User.js';
 import { createNotification } from './notificationController.js';
 import { createGeneratedAudioCover } from '../utils/audioCover.js';
+import { extractEmbeddedAudioArtwork } from '../services/embeddedAudioArtwork.js';
 import { canAccessReplayAudio } from '../services/assetAccessService.js';
 import { archiveRecordingAudio, getCloudObject } from '../services/audioArchiveService.js';
 import {
@@ -344,20 +345,6 @@ export async function uploadAudio(req, res, next) {
     let coverArtMode;
     let coverArtVariant = 0;
 
-    if (coverFile?.filename) {
-      coverArt = `/uploads/audio-covers/${coverFile.filename}`;
-      coverArtMode = 'uploaded';
-    } else {
-      const generated = createGeneratedAudioCover({
-        title: cleanTitle,
-        artistName: creatorDisplayName(req.user),
-        genre: cleanGenre,
-      });
-      coverArt = generated.dataUrl;
-      coverArtMode = 'generated';
-      coverArtVariant = generated.variant;
-    }
-
     let sourceBroadcast = null;
     if (broadcastId) {
       if (!mongoose.isValidObjectId(broadcastId)) {
@@ -396,6 +383,27 @@ export async function uploadAudio(req, res, next) {
           req,
           res,
         });
+      }
+    }
+
+    if (coverFile?.filename) {
+      coverArt = `/uploads/audio-covers/${coverFile.filename}`;
+      coverArtMode = 'uploaded';
+    } else {
+      const embeddedArtwork = await extractEmbeddedAudioArtwork(audioFile.path);
+      if (embeddedArtwork) {
+        coverArt = embeddedArtwork.coverArt;
+        coverArtMode = 'uploaded';
+        req.extractedCoverPath = embeddedArtwork.path;
+      } else {
+        const generated = createGeneratedAudioCover({
+          title: cleanTitle,
+          artistName: creatorDisplayName(req.user),
+          genre: cleanGenre,
+        });
+        coverArt = generated.dataUrl;
+        coverArtMode = 'generated';
+        coverArtVariant = generated.variant;
       }
     }
 

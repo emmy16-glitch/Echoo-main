@@ -8,6 +8,10 @@ import { matchesUploadedFileSignature } from '../services/uploadMediaSignature.j
 import { writeUploadChunkFully } from '../services/resumableUploadWrite.js';
 import { hasConfirmedUploadPrefix } from '../services/resumableUploadPrefixSafety.js';
 import { createGeneratedAudioCover } from '../utils/audioCover.js';
+import {
+  extractEmbeddedAudioArtwork,
+  removeExtractedAudioArtwork,
+} from '../services/embeddedAudioArtwork.js';
 import { notifyFollowersOfRelease } from './audioController.js';
 
 const UPLOAD_DIR = path.join(process.cwd(), 'uploads', 'audio');
@@ -134,6 +138,8 @@ export async function uploadChunk(req, res, next) {
 
 export async function completeUpload(req, res, next) {
   let unlock = null;
+  let extractedArtworkPath = null;
+  let artworkCommitted = false;
   try {
     const initial = await ownedSession(req.params.uploadId || req.body.uploadId, req.userId);
     if (!initial) return fail(res, 404, 'UPLOAD_NOT_FOUND', 'Upload session not found');
@@ -177,7 +183,9 @@ export async function completeUpload(req, res, next) {
     let audio = await Audio.findOne({ fileKey: finalFilename });
     const createdNew = !audio;
     if (!audio) {
-      const generated = !coverArt ? createGeneratedAudioCover({
+      const embeddedArtwork = !coverArt ? await extractEmbeddedAudioArtwork(finalPath) : null;
+      extractedArtworkPath = embeddedArtwork?.path || null;
+      const generated = !coverArt && !embeddedArtwork ? createGeneratedAudioCover({
         title: String(req.body.title || session.filename).trim(),
         artistName: req.user?.creatorProfile?.artistName || req.user?.creatorProfile?.organizationName || req.user?.displayName || req.user?.username || 'Echoo Creator',
         genre: req.body.genre || 'Other',
@@ -195,12 +203,13 @@ export async function completeUpload(req, res, next) {
         duration: Math.max(0, Number(req.body.duration) || 0),
         genre: req.body.genre || 'Other',
         tags: Array.isArray(req.body.tags) ? req.body.tags : [],
-        coverArt: coverArt || generated?.dataUrl || null,
-        coverArtMode: coverArt ? 'uploaded' : 'generated',
+        coverArt: coverArt || embeddedArtwork?.coverArt || generated?.dataUrl || null,
+        coverArtMode: (coverArt || embeddedArtwork) ? 'uploaded' : 'generated',
         coverArtVariant: Number(generated?.variant) || 0,
       });
       audio.setPublicPublication(req.body.isPublic);
       await audio.save();
+      artworkCommitted = true;
     }
 
     // Retried finalization must not duplicate records or creator counters.
@@ -217,7 +226,10 @@ export async function completeUpload(req, res, next) {
     }
     await audio.populate('artist', 'username displayName avatar');
     return res.status(201).json({ data: { audio } });
-  } catch (error) { return next(error); }
+  } catch (error) {
+    if (!artworkCommitted) await removeExtractedAudioArtwork(extractedArtworkPath);
+    return next(error);
+  }
   finally { if (unlock) await unlock(); }
 }
 

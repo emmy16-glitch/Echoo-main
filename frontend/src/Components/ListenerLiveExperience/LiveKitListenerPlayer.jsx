@@ -24,7 +24,11 @@ import {
 } from '../../services/liveRecoveryPolicy';
 import { resolveLiveKitUrl } from '../../services/livekitUrl';
 import { createVisiblePlaybackReconciler } from '../../services/listenerVisibleResume';
-import { resetListenerReceiverSamples, requestListenerPlaybackSession } from '../../services/listenerBackgroundPlayback';
+import {
+  getListenerMediaSessionPlaybackState,
+  resetListenerReceiverSamples,
+  requestListenerPlaybackSession,
+} from '../../services/listenerBackgroundPlayback';
 import './LiveKitListenerPlayer.css';
 
 const createLiveKitReconnectPolicy = () =>
@@ -43,6 +47,16 @@ const STATUS_COPY = {
   autoplay_blocked: 'Tap Play to hear audio',
   disconnected: 'Audio disconnected',
   failed: 'Audio disconnected',
+};
+
+const updateListenerMediaSessionState = (state) => {
+  try {
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = getListenerMediaSessionPlaybackState(state);
+    }
+  } catch {
+    // Lock-screen transport state is best-effort only.
+  }
 };
 
 const isEchooProgramPublication = (publication) => {
@@ -90,6 +104,7 @@ const LiveKitListenerPlayer = ({ broadcastId, isLive, track = null, onStateChang
   // hold (not tear the room down and start a reconnect storm).
   const roomLinkRef = useRef('connected');
   const needsAudioStartRef = useRef(false);
+  const backgroundPlaybackExpectedRef = useRef(false);
   const volumeRef = useRef(readListenerVolume());
   const mutedRef = useRef(readListenerVolume() === 0);
   const playbackIntentRef = useRef('play');
@@ -193,6 +208,7 @@ const LiveKitListenerPlayer = ({ broadcastId, isLive, track = null, onStateChang
 
     const clearAudio = () => {
       attachGenerationRef.current += 1;
+      backgroundPlaybackExpectedRef.current = false;
       Array.from(attachedRef.current.keys()).forEach(detachAttachment);
       attachedRef.current.clear();
       programParticipantRef.current = null;
@@ -254,6 +270,9 @@ const LiveKitListenerPlayer = ({ broadcastId, isLive, track = null, onStateChang
       const entries = Array.from(attachedRef.current.values());
       const playing = entries.some((entry) => currentAttachmentIsHealthy(entry) && mediaElementIsPlaying(entry.element));
       if (playing) {
+        if (document.visibilityState === 'hidden' && playbackIntentRef.current === 'play') {
+          backgroundPlaybackExpectedRef.current = true;
+        }
         reconnectAttemptRef.current = 0;
         watchdogMissStreakRef.current = 0;
         needsAudioStartRef.current = false;
@@ -925,12 +944,39 @@ const LiveKitListenerPlayer = ({ broadcastId, isLive, track = null, onStateChang
       // The optional waveform analyser must not compete with media playback
       // for a background audio context. Remote audio plays directly via <audio>.
       if (document.visibilityState === 'hidden') {
+        backgroundPlaybackExpectedRef.current =
+          playbackIntentRef.current === 'play' &&
+          Array.from(attachedRef.current.values()).some((entry) => mediaElementIsPlaying(entry.element));
+        updateListenerMediaSessionState({
+          isLive,
+          isPlaying: Array.from(attachedRef.current.values()).some((entry) => mediaElementIsPlaying(entry.element)),
+          playbackIntent: playbackIntentRef.current,
+          backgroundPlaybackExpected: backgroundPlaybackExpectedRef.current,
+        });
         void audioCtxRef.current?.suspend?.().catch(() => {});
       }
-      if (document.visibilityState === 'visible') void resumeVisiblePlayback();
+      if (document.visibilityState === 'visible') {
+        backgroundPlaybackExpectedRef.current = false;
+        updateListenerMediaSessionState({
+          isLive,
+          isPlaying: Array.from(attachedRef.current.values()).some((entry) => mediaElementIsPlaying(entry.element)),
+          playbackIntent: playbackIntentRef.current,
+          backgroundPlaybackExpected: false,
+        });
+        void resumeVisiblePlayback();
+      }
     };
     const onPageShow = () => {
       resetListenerReceiverSamples(attachedRef.current.values());
+      if (document.visibilityState === 'visible') {
+        backgroundPlaybackExpectedRef.current = false;
+        updateListenerMediaSessionState({
+          isLive,
+          isPlaying: Array.from(attachedRef.current.values()).some((entry) => mediaElementIsPlaying(entry.element)),
+          playbackIntent: playbackIntentRef.current,
+          backgroundPlaybackExpected: false,
+        });
+      }
       void resumeVisiblePlayback();
     };
 
@@ -1155,12 +1201,19 @@ const LiveKitListenerPlayer = ({ broadcastId, isLive, track = null, onStateChang
 
   const pauseAudio = useCallback(() => {
     playbackIntentRef.current = 'pause';
+    backgroundPlaybackExpectedRef.current = false;
     const elements = Array.from(audioHostRef.current?.querySelectorAll('audio') || []);
     elements.forEach((element) => element.pause());
+    updateListenerMediaSessionState({
+      isLive,
+      isPlaying: false,
+      playbackIntent: 'pause',
+      backgroundPlaybackExpected: false,
+    });
     setNeedsAudioStart(false);
     setIsPlaying(false);
     if (elements.length) setStatus('connected');
-  }, []);
+  }, [isLive]);
 
   const stopAudio = useCallback(() => {
     pauseAudio();
@@ -1183,9 +1236,8 @@ const LiveKitListenerPlayer = ({ broadcastId, isLive, track = null, onStateChang
   }, []);
 
   // Lock-screen / background-tab controls (mobile browsers, minimized
-  // windows): without these the OS shows no metadata and some platforms
-  // deprioritize the page's audio. Playback itself already survives
-  // backgrounding — this keeps the user in control while it does.
+  // windows) keep the OS media session active while the listener intends
+  // to continue playback and expose explicit play/pause controls.
   // Handlers map to discrete play/pause/stop so lock-screen buttons stay
   // truthful instead of toggling blindly.
   useEffect(() => {
@@ -1268,13 +1320,12 @@ const LiveKitListenerPlayer = ({ broadcastId, isLive, track = null, onStateChang
   };
 
   useEffect(() => {
-    try {
-      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator && isLive) {
-        navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
-      }
-    } catch {
-      // Lock-screen transport state is best-effort only.
-    }
+    updateListenerMediaSessionState({
+      isLive,
+      isPlaying,
+      playbackIntent: playbackIntentRef.current,
+      backgroundPlaybackExpected: backgroundPlaybackExpectedRef.current,
+    });
   }, [isLive, isPlaying]);
 
   useEffect(() => {
@@ -1308,15 +1359,6 @@ const LiveKitListenerPlayer = ({ broadcastId, isLive, track = null, onStateChang
       onToggleMute: toggleMute,
       onVolumeChange: changeVolume,
     });
-
-    // Keep the lock-screen transport icon truthful (playing vs paused).
-    try {
-      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator && isLive) {
-        navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
-      }
-    } catch {
-      // Best-effort only.
-    }
 
     return () => {
       onStateChange?.({ active: false, track: null, isPlaying: false, playerError: '', audioLevel: 0 });

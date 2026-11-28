@@ -14,3 +14,15 @@ export function requestListenerPlaybackSession(browserNavigator = globalThis.nav
     if (browserNavigator?.audioSession) browserNavigator.audioSession.type = 'playback';
   } catch { /* Audio Session API support varies; media elements remain primary. */ }
 }
+
+export function getListenerMediaSessionPlaybackState({
+  isLive,
+  isPlaying,
+  playbackIntent,
+  backgroundPlaybackExpected,
+}) {
+  if (!isLive) return 'none';
+  if (playbackIntent === 'pause') return 'paused';
+  if (isPlaying || backgroundPlaybackExpected) return 'playing';
+  return 'paused';
+}

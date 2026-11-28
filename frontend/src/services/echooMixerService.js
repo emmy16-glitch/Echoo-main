@@ -7,11 +7,14 @@ import {
   getCachedCreatorAudioSettings,
   normalizeCreatorAudioSettings,
 } from './creatorAudioPreferences.js';
+import { measureAudioSamples, METER_FLOOR_DBFS } from './audioMetering.js';
 
-const MIN_DB = -60;
+const MIN_DB = METER_FLOOR_DBFS;
 const MAX_CHANNEL_DB = 6;
 const MAX_MASTER_DB = 3;
 const CLIP_DB = -1;
+const METER_FFT_SIZE = 2048;
+const METER_DB_UPDATE_THRESHOLD = 0.1;
 const PCM_CAPTURE_WORKLET_URL = './echoo-pcm-capture-worklet.js';
 const MASTER_LIMITER_WORKLET_URL = './echoo-master-limiter-worklet.js';
 const PCM_CAPTURE_CHANNELS = 2;
@@ -30,7 +33,7 @@ const dbToGain = (db) => {
 
 export const gainToDb = (gain) => {
   const value = Number(gain);
-  if (!Number.isFinite(value) || value <= 0.001) return MIN_DB;
+  if (!Number.isFinite(value) || value <= 0) return MIN_DB;
   return Math.max(MIN_DB, 20 * Math.log10(value));
 };
 
@@ -336,12 +339,12 @@ const ensureContext = async () => {
     voiceInputNode = audioContext.createGain();
     voiceOutputNode = audioContext.createGain();
 
-    masterAnalyser.fftSize = 512;
+    masterAnalyser.fftSize = METER_FFT_SIZE;
     masterAnalyser.smoothingTimeConstant = 0.72;
     masterMeterData = new Float32Array(masterAnalyser.fftSize);
-    masterLeftAnalyser.fftSize = 512;
+    masterLeftAnalyser.fftSize = METER_FFT_SIZE;
     masterLeftAnalyser.smoothingTimeConstant = 0.72;
-    masterRightAnalyser.fftSize = 512;
+    masterRightAnalyser.fftSize = METER_FFT_SIZE;
     masterRightAnalyser.smoothingTimeConstant = 0.72;
     masterLeftMeterData = new Float32Array(masterLeftAnalyser.fftSize);
     masterRightMeterData = new Float32Array(masterRightAnalyser.fftSize);
@@ -547,11 +550,11 @@ const connectStream = async (channelId, stream, sourceLabel, deviceId = '') => {
   const meterSinkNode = context.createGain();
   const gainNode = context.createGain();
   const soloMonitorGainNode = context.createGain();
-  analyser.fftSize = 512;
+  analyser.fftSize = METER_FFT_SIZE;
   analyser.smoothingTimeConstant = 0.72;
-  leftAnalyser.fftSize = 512;
+  leftAnalyser.fftSize = METER_FFT_SIZE;
   leftAnalyser.smoothingTimeConstant = 0.72;
-  rightAnalyser.fftSize = 512;
+  rightAnalyser.fftSize = METER_FFT_SIZE;
   rightAnalyser.smoothingTimeConstant = 0.72;
   meterSinkNode.gain.value = 0;
   soloMonitorGainNode.gain.value = 0;
@@ -663,21 +666,7 @@ const readMeter = (analyser, data) => {
   }
 
   analyser.getFloatTimeDomainData(data);
-  let sum = 0;
-  let peak = 0;
-
-  for (let index = 0; index < data.length; index += 1) {
-    const sample = Math.abs(data[index]);
-    sum += sample * sample;
-    if (sample > peak) peak = sample;
-  }
-
-  const rms = Math.sqrt(sum / data.length);
-  const rmsDb = Math.max(MIN_DB, 20 * Math.log10(Math.max(rms, 0.000001)));
-  const peakDb = Math.max(MIN_DB, 20 * Math.log10(Math.max(peak, 0.000001)));
-  const level = Math.max(0, Math.min(1, (peakDb - MIN_DB) / Math.abs(MIN_DB)));
-
-  return { level, rmsDb, peakDb };
+  return measureAudioSamples(data);
 };
 
 function startMeterLoop() {
@@ -707,11 +696,11 @@ function startMeterLoop() {
 
       if (
         Math.abs(meter.level - channel.level) > 0.004 ||
-        Math.abs(meter.peakDb - channel.peakDb) > 0.5 ||
+        Math.abs(meter.peakDb - channel.peakDb) >= METER_DB_UPDATE_THRESHOLD ||
         Math.abs(left.level - Number(channel.leftLevel || 0)) > 0.004 ||
         Math.abs(right.level - Number(channel.rightLevel || 0)) > 0.004 ||
-        Math.abs(left.peakDb - Number(channel.leftPeakDb ?? MIN_DB)) > 0.5 ||
-        Math.abs(right.peakDb - Number(channel.rightPeakDb ?? MIN_DB)) > 0.5
+        Math.abs(left.peakDb - Number(channel.leftPeakDb ?? MIN_DB)) >= METER_DB_UPDATE_THRESHOLD ||
+        Math.abs(right.peakDb - Number(channel.rightPeakDb ?? MIN_DB)) >= METER_DB_UPDATE_THRESHOLD
       ) {
         channels = {
           ...channels,
@@ -760,11 +749,11 @@ function startMeterLoop() {
       const right = readMeter(masterRightAnalyser, masterRightMeterData);
       if (
         Math.abs(meter.level - master.level) > 0.004 ||
-        Math.abs(meter.peakDb - master.peakDb) > 0.5 ||
+        Math.abs(meter.peakDb - master.peakDb) >= METER_DB_UPDATE_THRESHOLD ||
         Math.abs(left.level - master.leftLevel) > 0.004 ||
         Math.abs(right.level - master.rightLevel) > 0.004 ||
-        Math.abs(left.peakDb - master.leftPeakDb) > 0.5 ||
-        Math.abs(right.peakDb - master.rightPeakDb) > 0.5
+        Math.abs(left.peakDb - master.leftPeakDb) >= METER_DB_UPDATE_THRESHOLD ||
+        Math.abs(right.peakDb - master.rightPeakDb) >= METER_DB_UPDATE_THRESHOLD
       ) {
         master = {
           ...master,
@@ -1054,11 +1043,11 @@ const connectMediaElementUrl = async ({
   const gainNode = context.createGain();
   const soloMonitorGainNode = context.createGain();
 
-  analyser.fftSize = 512;
+  analyser.fftSize = METER_FFT_SIZE;
   analyser.smoothingTimeConstant = 0.72;
-  leftAnalyser.fftSize = 512;
+  leftAnalyser.fftSize = METER_FFT_SIZE;
   leftAnalyser.smoothingTimeConstant = 0.72;
-  rightAnalyser.fftSize = 512;
+  rightAnalyser.fftSize = METER_FFT_SIZE;
   rightAnalyser.smoothingTimeConstant = 0.72;
   meterSinkNode.gain.value = 0;
   soloMonitorGainNode.gain.value = 0;

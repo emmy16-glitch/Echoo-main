@@ -68,8 +68,24 @@ const RECOVERY_SOURCE_LABELS = Object.freeze({
 
 const formatDb = (value) => {
   const db = Number(value);
-  if (!Number.isFinite(db) || db <= ECHOO_MIXER_LIMITS.minDb + 0.1) return '-∞ dB';
+  if (!Number.isFinite(db) || db <= ECHOO_MIXER_LIMITS.minDb) return '-∞ dB';
   return `${db > 0 ? '+' : ''}${db.toFixed(1)} dB`;
+};
+
+const formatSignalDb = (value) => {
+  const db = Number(value);
+  if (!Number.isFinite(db) || db <= ECHOO_MIXER_LIMITS.minDb) {
+    return `<= ${ECHOO_MIXER_LIMITS.minDb} dBFS`;
+  }
+  return `${db > 0 ? '+' : ''}${db.toFixed(1)} dBFS`;
+};
+
+const formatSignalReadout = (value) => {
+  const db = Number(value);
+  if (!Number.isFinite(db) || db <= ECHOO_MIXER_LIMITS.minDb) {
+    return `<=${ECHOO_MIXER_LIMITS.minDb}`;
+  }
+  return `${db > 0 ? '+' : ''}${db.toFixed(1)}`;
 };
 
 const formatMediaTime = (seconds) => {
@@ -172,7 +188,7 @@ const LevelMeter = ({ connected = true, level = 0, peakDb, master = false }) => 
 
   return (
     <div className={`eam-level ${state.id}`}>
-      <div className="eam-level-track" aria-label={`${state.label}. Peak ${formatDb(peakDb)}`}>
+      <div className="eam-level-track" aria-label={`${state.label}. Sample peak ${formatSignalDb(peakDb)}`}>
         <span style={{ width: `${width}%` }} />
         <i className="eam-zone-low" />
         <i className="eam-zone-good" />
@@ -248,6 +264,7 @@ const CreatorAudioMixer = ({ compact = false, approved = false, sessionState = n
   const preferenceSaveTimerRef = useRef(null);
   const monitorWasEnabledBeforeTestRef = useRef(false);
   const approvedMeterRefs = useRef(new Map());
+  const approvedMeterReadoutRefs = useRef(new Map());
   const [audioMenuOpen, setAudioMenuOpen] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [mediaDragActive, setMediaDragActive] = useState(false);
@@ -268,24 +285,33 @@ const CreatorAudioMixer = ({ compact = false, approved = false, sessionState = n
     if (!approved) return undefined;
     return subscribeEchooMeters((next) => {
       const levels = {
-        hostLeft: next.channels?.host?.leftLevel,
-        hostRight: next.channels?.host?.rightLevel,
-        channel2Left: next.channels?.channel2?.leftLevel,
-        channel2Right: next.channels?.channel2?.rightLevel,
-        guestLeft: next.channels?.guest?.leftLevel,
-        guestRight: next.channels?.guest?.rightLevel,
-        media: next.channels?.media?.level,
-        screen: next.channels?.screen?.level,
-        masterLeft: next.master?.leftLevel,
-        masterRight: next.master?.rightLevel,
+        hostLeft: { level: next.channels?.host?.leftLevel, peakDb: next.channels?.host?.leftPeakDb },
+        hostRight: { level: next.channels?.host?.rightLevel, peakDb: next.channels?.host?.rightPeakDb },
+        channel2Left: { level: next.channels?.channel2?.leftLevel, peakDb: next.channels?.channel2?.leftPeakDb },
+        channel2Right: { level: next.channels?.channel2?.rightLevel, peakDb: next.channels?.channel2?.rightPeakDb },
+        guestLeft: { level: next.channels?.guest?.leftLevel, peakDb: next.channels?.guest?.leftPeakDb },
+        guestRight: { level: next.channels?.guest?.rightLevel, peakDb: next.channels?.guest?.rightPeakDb },
+        media: { level: next.channels?.media?.level, peakDb: next.channels?.media?.peakDb },
+        screen: { level: next.channels?.screen?.level, peakDb: next.channels?.screen?.peakDb },
+        masterLeft: { level: next.master?.leftLevel, peakDb: next.master?.leftPeakDb },
+        masterRight: { level: next.master?.rightLevel, peakDb: next.master?.rightPeakDb },
       };
-      Object.entries(levels).forEach(([key, rawLevel]) => {
+      Object.entries(levels).forEach(([key, reading]) => {
         const node = approvedMeterRefs.current.get(key);
         if (!node) return;
-        const level = Math.max(0, Math.min(1, Number(rawLevel) || 0));
-        const active = Math.round(level * 14);
+        const level = Math.max(0, Math.min(1, Number(reading.level) || 0));
+        const rawPeakDb = Number(reading.peakDb);
+        const peakDb = Number.isFinite(rawPeakDb) ? rawPeakDb : ECHOO_MIXER_LIMITS.minDb;
+        const meterDb = Math.max(ECHOO_MIXER_LIMITS.minDb, Math.min(0, peakDb));
+        const active = Math.ceil(level * node.children.length);
         node.querySelectorAll('i').forEach((segment, index) => segment.classList.toggle('active', index < active));
-        node.setAttribute('aria-valuenow', String(Math.round(level * 100)));
+        node.setAttribute('aria-valuenow', String(meterDb));
+        node.setAttribute('aria-valuetext', `${formatSignalDb(peakDb)} sample peak`);
+        const readout = approvedMeterReadoutRefs.current.get(key);
+        if (readout) {
+          readout.textContent = formatSignalReadout(peakDb);
+          readout.title = `Sample peak: ${formatSignalDb(peakDb)}`;
+        }
       });
     });
   }, [approved]);
@@ -880,7 +906,17 @@ const CreatorAudioMixer = ({ compact = false, approved = false, sessionState = n
       { id: 'channel2', title: 'GUEST 1', role: 'Guest 1 source', empty: 'No source' },
       { id: 'guest', title: 'GUEST 2', role: 'Guest 2 / Call-in', empty: 'No source' },
     ];
-    const dbLabels = ['0', '-10', '-20', '-30', '-40', '-50'];
+    const dbLabels = [
+      { value: 0, label: '0 dBFS' },
+      { value: -6, label: '-6' },
+      { value: -12, label: '-12' },
+      { value: -18, label: '-18' },
+      { value: -24, label: '-24' },
+      { value: -36, label: '-36' },
+      { value: -48, label: '-48' },
+      { value: ECHOO_MIXER_LIMITS.minDb, label: String(ECHOO_MIXER_LIMITS.minDb) },
+    ];
+    const APPROVED_METER_SEGMENTS = 30;
     const APPROVED_UNITY_POSITION = 62;
     const dbToApprovedPosition = (db, maxDb) => {
       const value = Math.max(ECHOO_MIXER_LIMITS.minDb, Math.min(maxDb, Number(db) || 0));
@@ -896,16 +932,73 @@ const CreatorAudioMixer = ({ compact = false, approved = false, sessionState = n
       const ratioFromTop = (100 - position) / 100;
       return `${ratioFromTop * 100}%`;
     };
-    const renderApprovedMeter = (channel, label, meterKey) => {
-      const active = Math.round(Math.max(0, Math.min(1, Number(channel?.level) || 0)) * 14);
-      return <div ref={(node) => { if (node) approvedMeterRefs.current.set(meterKey, node); else approvedMeterRefs.current.delete(meterKey); }} className="eam-approved-meter" role="meter" aria-label={`${label} level`} aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round((Number(channel?.level) || 0) * 100)}>{Array.from({ length: 14 }, (_, index) => <i key={index} className={index < active ? 'active' : ''} />)}</div>;
+    const renderFaderScale = (maxDb) => [...new Set([
+      maxDb,
+      0,
+      -10,
+      -20,
+      -30,
+      -40,
+      ECHOO_MIXER_LIMITS.minDb,
+    ])]
+      .sort((left, right) => right - left)
+      .map((db) => {
+        const position = dbToApprovedPosition(db, maxDb);
+        const label = db <= ECHOO_MIXER_LIMITS.minDb
+          ? '-∞'
+          : `${db > 0 ? '+' : ''}${db}`;
+        return <span key={db} style={{ '--fader-position': faderPosition(position) }}>{label}</span>;
+      });
+    const renderApprovedMeter = (channel, label, meterKey, segmentCount = APPROVED_METER_SEGMENTS) => {
+      const peakValue = Number(channel?.peakDb);
+      const peakDb = Number.isFinite(peakValue) ? peakValue : ECHOO_MIXER_LIMITS.minDb;
+      const meterDb = Math.max(ECHOO_MIXER_LIMITS.minDb, Math.min(0, peakDb));
+      const level = Math.max(0, Math.min(1, Number(channel?.level) || 0));
+      const active = Math.ceil(level * segmentCount);
+      return (
+        <div
+          ref={(node) => { if (node) approvedMeterRefs.current.set(meterKey, node); else approvedMeterRefs.current.delete(meterKey); }}
+          className="eam-approved-meter"
+          role="meter"
+          aria-label={`${label} sample peak`}
+          aria-valuemin={ECHOO_MIXER_LIMITS.minDb}
+          aria-valuemax="0"
+          aria-valuenow={meterDb}
+          aria-valuetext={formatSignalDb(peakDb)}
+        >
+          {Array.from({ length: segmentCount }, (_, index) => {
+            const segmentUpperDb = ECHOO_MIXER_LIMITS.minDb
+              + (((index + 1) / segmentCount) * Math.abs(ECHOO_MIXER_LIMITS.minDb));
+            const band = segmentUpperDb <= -18 ? 'safe' : segmentUpperDb <= -6 ? 'warning' : 'clip';
+            return <i key={index} className={`${index < active ? 'active ' : ''}is-${band}`} />;
+          })}
+        </div>
+      );
     };
-    const renderApprovedStereoMeter = (channel, label, meterPrefix) => (
-      <div className="eam-approved-stereo-meter" aria-label={`${label} stereo level`}>
-        <div className="eam-approved-stereo-column"><span>L</span>{renderApprovedMeter({ level: channel.leftLevel, peakDb: channel.leftPeakDb }, `${label} left`, `${meterPrefix}Left`)}</div>
-        <div className="eam-approved-stereo-column"><span>R</span>{renderApprovedMeter({ level: channel.rightLevel, peakDb: channel.rightPeakDb }, `${label} right`, `${meterPrefix}Right`)}</div>
-      </div>
-    );
+    const renderApprovedStereoMeter = (channel, label, meterPrefix) => {
+      const renderStereoColumn = (side, level, peakDb) => {
+        const meterKey = `${meterPrefix}${side}`;
+        return (
+          <div className="eam-approved-stereo-column" key={side}>
+            <span>{side === 'Left' ? 'L' : 'R'}</span>
+            <output
+              ref={(node) => { if (node) approvedMeterReadoutRefs.current.set(meterKey, node); else approvedMeterReadoutRefs.current.delete(meterKey); }}
+              className="eam-approved-meter-reading"
+              title={`Sample peak: ${formatSignalDb(peakDb)}`}
+            >
+              {formatSignalReadout(peakDb)}
+            </output>
+            {renderApprovedMeter({ level, peakDb }, `${label} ${side.toLowerCase()}`, meterKey)}
+          </div>
+        );
+      };
+      return (
+        <div className="eam-approved-stereo-meter" aria-label={`${label} stereo sample peak`}>
+          {renderStereoColumn('Left', channel.leftLevel, channel.leftPeakDb)}
+          {renderStereoColumn('Right', channel.rightLevel, channel.rightPeakDb)}
+        </div>
+      );
+    };
     const renderApprovedStrip = ({ id, title, role }) => {
       const channel = channels[id] || {};
       const faderDb = gainToDb(channel.gain ?? 1);
@@ -921,10 +1014,10 @@ const CreatorAudioMixer = ({ compact = false, approved = false, sessionState = n
       const sourceTitle = channel.connected ? channel.sourceLabel : role;
       return (
         <article className="eam-approved-strip" key={id}>
-          <header><div><strong>{title}</strong><span>{sourceTitle}</span></div></header>
+          <header><div><strong>{title}</strong><span>{sourceTitle}</span></div><output className="eam-approved-fader-reading" title="Gain relative to unity">{formatDb(faderDb)}</output></header>
           <div className="eam-approved-controls">
-            <div className="eam-approved-meter-area"><div className="eam-approved-db">{dbLabels.map((label) => <span key={label}>{label}</span>)}</div>{renderApprovedStereoMeter(channel, title, id)}</div>
-            <label className="eam-approved-fader" style={{ '--fader-position': faderPosition(approvedFaderValue) }}><FiCircle className="eam-approved-fader-cap" aria-hidden="true" /><input type="range" min="0" max="100" step="1" value={approvedFaderValue} onChange={(event) => setMixerChannelGainDb(id, approvedPositionToDb(event.target.value, ECHOO_MIXER_LIMITS.maxChannelDb))} disabled={!channel.connected} aria-label={`${title} level`} aria-valuetext={formatDb(faderDb)} /><FiMinus className="eam-approved-fader-mark" aria-hidden="true" /></label>
+            <div className="eam-approved-meter-area"><div className="eam-approved-db" aria-label="Sample peak scale in dBFS">{dbLabels.map(({ value, label }) => <span key={value} style={{ '--db-position': `${((0 - value) / Math.abs(ECHOO_MIXER_LIMITS.minDb)) * 100}%` }}>{label}</span>)}</div>{renderApprovedStereoMeter(channel, title, id)}</div>
+            <label className="eam-approved-fader" title="Gain in dB; 0 dB is unity" style={{ '--fader-position': faderPosition(approvedFaderValue) }}><FiCircle className="eam-approved-fader-cap" aria-hidden="true" /><span className="eam-approved-fader-scale" aria-hidden="true">{renderFaderScale(ECHOO_MIXER_LIMITS.maxChannelDb)}</span><input type="range" min="0" max="100" step="0.1" value={approvedFaderValue} onChange={(event) => setMixerChannelGainDb(id, approvedPositionToDb(event.target.value, ECHOO_MIXER_LIMITS.maxChannelDb))} disabled={!channel.connected} aria-label={`${title} gain`} aria-valuetext={formatDb(faderDb)} /><FiMinus className="eam-approved-fader-mark" aria-hidden="true" /></label>
           </div>
           <div className="eam-approved-actions">
             <button type="button" className={`eam-approved-monitor ${channel.solo ? 'active' : ''}`} onClick={() => handleListenOnly(id)} disabled={!channel.connected || monitorWorking} aria-pressed={Boolean(channel.solo)}><FiHeadphones /> Monitor</button>
@@ -992,8 +1085,8 @@ const CreatorAudioMixer = ({ compact = false, approved = false, sessionState = n
         <div className="eam-approved-grid">
           {strips.map(renderApprovedStrip)}
           <article className="eam-approved-strip master">
-            <header><div><strong>MASTER OUTPUT</strong><span>Main Mix</span></div></header>
-            <div className="eam-approved-controls"><div className="eam-approved-meter-area"><div className="eam-approved-db">{dbLabels.map((label) => <span key={label}>{label}</span>)}</div>{renderApprovedStereoMeter(master, 'Master output', 'master')}</div><label className="eam-approved-fader" style={{ '--fader-position': faderPosition(approvedMasterFaderValue) }}><FiCircle className="eam-approved-fader-cap" aria-hidden="true" /><input type="range" min="0" max="100" step="1" value={approvedMasterFaderValue} onChange={(event) => setMasterGainDb(approvedPositionToDb(event.target.value, ECHOO_MIXER_LIMITS.maxMasterDb))} aria-label="Main mix level" aria-valuetext={formatDb(masterDb)} /><FiMinus className="eam-approved-fader-mark" aria-hidden="true" /></label></div>
+            <header><div><strong>MASTER OUTPUT</strong><span>Main Mix</span></div><output className="eam-approved-fader-reading" title="Gain relative to unity">{formatDb(masterDb)}</output></header>
+            <div className="eam-approved-controls"><div className="eam-approved-meter-area"><div className="eam-approved-db" aria-label="Sample peak scale in dBFS">{dbLabels.map(({ value, label }) => <span key={value} style={{ '--db-position': `${((0 - value) / Math.abs(ECHOO_MIXER_LIMITS.minDb)) * 100}%` }}>{label}</span>)}</div>{renderApprovedStereoMeter(master, 'Master output', 'master')}</div><label className="eam-approved-fader" title="Gain in dB; 0 dB is unity" style={{ '--fader-position': faderPosition(approvedMasterFaderValue) }}><FiCircle className="eam-approved-fader-cap" aria-hidden="true" /><span className="eam-approved-fader-scale" aria-hidden="true">{renderFaderScale(ECHOO_MIXER_LIMITS.maxMasterDb)}</span><input type="range" min="0" max="100" step="0.1" value={approvedMasterFaderValue} onChange={(event) => setMasterGainDb(approvedPositionToDb(event.target.value, ECHOO_MIXER_LIMITS.maxMasterDb))} aria-label="Main mix gain" aria-valuetext={formatDb(masterDb)} /><FiMinus className="eam-approved-fader-mark" aria-hidden="true" /></label></div>
             <button type="button" className={`eam-approved-monitor eam-approved-monitor-mix ${monitoring.enabled ? 'active' : ''}`} onClick={handleMonitoring} disabled={monitorWorking} aria-pressed={Boolean(monitoring.enabled)}><FiHeadphones /> Monitor Mix</button>
             <label className="eam-approved-select"><select value={monitorDeviceId || monitoring.outputDeviceId || ''} onChange={(event) => changeMonitorOutput(event.target.value)} disabled={monitorWorking || !monitoring.outputSelectionSupported} aria-label="Main mix output"><option value="">Default Output</option>{outputs.filter((device) => device.deviceId && device.deviceId !== 'default').map((device) => <option key={device.deviceId} value={device.deviceId}>{device.label}</option>)}</select><FiChevronDown /></label>
           </article>
@@ -1015,7 +1108,7 @@ const CreatorAudioMixer = ({ compact = false, approved = false, sessionState = n
                   <div className="eam-approved-media-copy"><strong>{activeMediaId === 'screen' ? 'Browser audio' : activeMedia.sourceLabel}</strong><span>{activeMediaId === 'screen' ? 'Shared browser / tab source' : formatMediaTime(mediaDuration)}</span></div>
                   {activeMediaId === 'media' && <button type="button" className="eam-approved-play" onClick={toggleMediaPlayback} aria-label={channels.media.playing ? 'Pause audio' : 'Play audio'}>{channels.media.playing ? <FiPause /> : <FiPlay />}</button>}
                   {activeMediaId === 'media' && <div className="eam-approved-media-progress"><span>{formatMediaTime(mediaCurrentTime)} / {formatMediaTime(mediaDuration)}</span><input type="range" min="0" max={Math.max(1, mediaDuration)} step=".1" value={Math.min(mediaCurrentTime, mediaDuration)} onChange={(event) => seekMedia(event.target.value)} aria-label="Media position" /></div>}
-                  <div className="eam-approved-media-levels"><div className="eam-approved-media-mini-meter">{renderApprovedMeter(activeMedia, 'Media', activeMediaId)}</div><label><FiVolume2 aria-hidden="true" /><input type="range" min={ECHOO_MIXER_LIMITS.minDb} max={ECHOO_MIXER_LIMITS.maxChannelDb} step="0.5" value={gainToDb(activeMedia.gain ?? 1)} onChange={(event) => setMixerChannelGainDb(activeMediaId, event.target.value)} aria-label="Media volume" /></label></div>
+                  <div className="eam-approved-media-levels"><div className="eam-approved-media-mini-meter">{renderApprovedMeter(activeMedia, 'Media', activeMediaId, 14)}</div><label><FiVolume2 aria-hidden="true" /><input type="range" min={ECHOO_MIXER_LIMITS.minDb} max={ECHOO_MIXER_LIMITS.maxChannelDb} step="0.5" value={gainToDb(activeMedia.gain ?? 1)} onChange={(event) => setMixerChannelGainDb(activeMediaId, event.target.value)} aria-label="Media volume" /></label></div>
                   <div className="eam-approved-media-actions"><button type="button" className={activeMedia.solo ? 'active' : ''} onClick={() => handleListenOnly(activeMediaId)}><FiHeadphones /> Monitor</button><button type="button" className={activeMedia.muted ? 'active muted' : ''} onClick={() => toggleMixerChannelMute(activeMediaId)}><FaVolumeMute /> {activeMedia.muted ? 'Muted' : 'Mute'}</button><button type="button" className="remove" onClick={() => disconnectMixerChannel(activeMediaId)}><FiTrash2 /> {activeMediaId === 'screen' ? 'Stop sharing' : 'Remove'}</button></div>
                 </div>
               </>

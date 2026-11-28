@@ -9,6 +9,7 @@ import { matchesUploadedFileSignature } from '../services/uploadMediaSignature.j
 export { matchesUploadedFileSignature } from '../services/uploadMediaSignature.js';
 import { requireAudioDownloadAccess } from '../middleware/audioDownloadAccess.js';
 import { downloadAuthorizedAudio } from '../controllers/audioDownloadController.js';
+import { removeExtractedAudioArtwork } from '../services/embeddedAudioArtwork.js';
 import {
   uploadAudio,
   getAudio,
@@ -253,6 +254,7 @@ const removeUploadedFiles = async (req) => {
       }
     })
   );
+  await removeExtractedAudioArtwork(req.extractedCoverPath);
 };
 
 const readFileHeader = async (filePath, length = 16) => {
