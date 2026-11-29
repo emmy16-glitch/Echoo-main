@@ -273,6 +273,12 @@ const LiveKitListenerPlayer = ({ broadcastId, isLive, track = null, onStateChang
         if (document.visibilityState === 'hidden' && playbackIntentRef.current === 'play') {
           backgroundPlaybackExpectedRef.current = true;
         }
+        updateListenerMediaSessionState({
+          isLive,
+          isPlaying: true,
+          playbackIntent: playbackIntentRef.current,
+          backgroundPlaybackExpected: backgroundPlaybackExpectedRef.current,
+        });
         reconnectAttemptRef.current = 0;
         watchdogMissStreakRef.current = 0;
         needsAudioStartRef.current = false;
@@ -283,6 +289,12 @@ const LiveKitListenerPlayer = ({ broadcastId, isLive, track = null, onStateChang
         return true;
       }
       if (playbackIntentRef.current === 'pause' && entries.some(currentAttachmentIsHealthy)) {
+        updateListenerMediaSessionState({
+          isLive,
+          isPlaying: false,
+          playbackIntent: 'pause',
+          backgroundPlaybackExpected: false,
+        });
         needsAudioStartRef.current = false;
         setNeedsAudioStart(false);
         setIsPlaying(false);
@@ -296,8 +308,20 @@ const LiveKitListenerPlayer = ({ broadcastId, isLive, track = null, onStateChang
         return false;
       }
       if (entries.some(currentAttachmentIsHealthy)) {
+        updateListenerMediaSessionState({
+          isLive,
+          isPlaying: false,
+          playbackIntent: playbackIntentRef.current,
+          backgroundPlaybackExpected: false,
+        });
         setStatus('recovering_audio');
       } else {
+        updateListenerMediaSessionState({
+          isLive,
+          isPlaying: false,
+          playbackIntent: playbackIntentRef.current,
+          backgroundPlaybackExpected: false,
+        });
         setStatus('waiting_for_program');
       }
       return false;
