@@ -26,3 +26,17 @@ export const inspectRecoveryChunkTimeline = (chunks = [], toleranceMs = 40) => {
   }
   return { valid: true, durationMs: previousEnd };
 };
+
+export const recoveryTimelineCoversDuration = (
+  timeline,
+  expectedDurationSeconds,
+  toleranceSeconds = 8,
+) => {
+  const durationMs = Number(timeline?.durationMs);
+  const expectedSeconds = Number(expectedDurationSeconds);
+  const tolerance = Math.max(0, Number(toleranceSeconds) || 0);
+
+  if (!Number.isFinite(durationMs) || durationMs < 0) return false;
+  if (!Number.isFinite(expectedSeconds) || expectedSeconds <= 0) return true;
+  return durationMs / 1000 + tolerance >= expectedSeconds;
+};

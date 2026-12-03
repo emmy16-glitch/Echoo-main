@@ -175,14 +175,7 @@ const RecordingSaveBanner = () => {
           break;
         case 'done':
           window.clearTimeout(hideTimerRef.current);
-          setState({
-            kind: 'done',
-            key: detail.key,
-            title: detail.title,
-            audioId: detail.audioId || null,
-            localCopy: detail.localCopy || null,
-          });
-          hideTimerRef.current = window.setTimeout(() => setState(null), 10000);
+          setState(null);
           break;
         case 'error':
           window.clearTimeout(hideTimerRef.current);

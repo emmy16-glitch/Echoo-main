@@ -235,7 +235,7 @@ const CreatorSettingsWorkspace = () => {
     setMessage(saved.autoSave
       ? isDesktop
         ? `Future broadcasts will automatically keep a ${saved.format.toUpperCase()} copy in Echoo Recordings on this computer.`
-        : `Future broadcasts will prepare a ${saved.format.toUpperCase()} device copy and keep the local master until you tap Save. Browsers require that final save tap.`
+        : `Future broadcasts will automatically download a ${saved.format.toUpperCase()} copy to this browser's Downloads location.`
       : 'Future broadcasts will stay on Echoo only unless you export them manually.');
     setError('');
   };
@@ -515,7 +515,7 @@ const CreatorSettingsWorkspace = () => {
               <span>
                 {isDesktop
                   ? 'Echoo Desktop files recordings into Desktop/Echoo Recordings/<year>/<month>.'
-                  : 'Web/phone browsers keep the local master ready and require one Save tap after the broadcast. Echoo then uses the file picker/share sheet when available, with normal browser download fallback.'}
+                  : 'Web browsers start a download to the browser’s configured Downloads location. The browser may still ask where to save if that is enabled in its own settings.'}
               </span>
               {isDesktop && (
                 <button type="button" onClick={() => { void openRecordingFolder(); }}>

@@ -534,15 +534,9 @@ const CreatorLiveConnectedWorkspace = ({
 
       if (status === 'done') {
         setError((current) => current === RECORDING_FINALIZATION_WARNING ? '' : current);
-        setRecordingProgress((current) => current
-          ? { ...current, stage: 'done', percent: 100, completedAt: Date.now() }
-          : null);
+        setRecordingProgress(null);
+        setMessage('');
         window.clearTimeout(offAirNoticeTimeoutRef.current);
-        setMessage('Recording saved safely to Recordings.');
-        offAirNoticeTimeoutRef.current = window.setTimeout(() => {
-          setMessage('');
-          setRecordingProgress(null);
-        }, 4200);
         return;
       }
 

@@ -42,7 +42,7 @@ test('End Broadcast opens an app dialog and only the confirmed action calls the 
   assert.match(source, /aria-modal="true"/);
 });
 
-test('browser device download is offered only after Echoo server finalization and never needs a giant upload', async () => {
+test('browser device copy starts automatically after server verification without a giant upload', async () => {
   const service = await read('../../services/batch3Service.js');
   const autosave = await read('../../services/recordingAutosave.js');
   const exportService = await read('../../services/recordingExportService.js');
@@ -54,13 +54,30 @@ test('browser device download is offered only after Echoo server finalization an
   const apiCompletion = realtimeSection.indexOf("/end`");
   const readyAnnouncement = finalizeSection.indexOf('announceFinishedBroadcastRecording');
   const finalizeCall = autosave.indexOf('finalizeServerReplay');
+  const serverVerification = autosave.indexOf(
+    'getServerRecordingProgress(recording.broadcastId)',
+    finalizeCall
+  );
+  const automaticDownload = autosave.indexOf(
+    'localCopy = await saveAutomaticLocalCopy({',
+    serverVerification
+  );
   const browserChoice = autosave.indexOf("status: 'device-choice'", finalizeCall);
 
   assert.ok(apiCompletion >= 0);
   assert.ok(readyAnnouncement >= 0);
-  assert.ok(finalizeCall >= 0 && browserChoice > finalizeCall, 'browser MP3/WAV choice must appear after server replay finalization');
+  assert.ok(
+    finalizeCall >= 0 &&
+      serverVerification > finalizeCall &&
+      automaticDownload > serverVerification,
+    'automatic browser download must follow verified server replay finalization'
+  );
+  assert.ok(browserChoice > automaticDownload, 'the legacy undecided-preference choice stays behind the automatic path');
+  assert.match(autosave, /window\.echooDesktop\?\.isDesktop !== true\) \{\s*return null/);
   assert.match(exportService, /encodeLocalWavToMp3/);
   assert.match(exportService, /source: 'local-wav-encode'/);
+  assert.match(exportService, /startServerRecordingBrowserDownload\(\{ audioId, filename \}\)/);
+  assert.match(exportService, /await downloadViaAnchor\(bytes, filename\)/);
   assert.match(exportService, /navigator\.share/);
   assert.match(exportService, /showSaveFilePicker/);
   assert.doesNotMatch(autosave, /uploadAudioWithProgress/);
@@ -69,6 +86,7 @@ test('browser device download is offered only after Echoo server finalization an
   assert.match(banner, /Save WAV copy/);
   assert.match(banner, /Retry Echoo save/);
   assert.match(autosave, /SERVER_END_PENDING/);
+  assert.match(autosave, /localCopy\?\.downloadStarted/);
   assert.match(autosave, /skipDeviceSave:\s*true/);
 });
 

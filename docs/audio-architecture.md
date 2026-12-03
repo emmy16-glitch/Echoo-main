@@ -192,6 +192,10 @@ If the primary server recorder fails, Echoo may convert the OPFS master into bou
 backend validates each recovery WAV as 48 kHz, stereo, 24-bit PCM. The legacy
 chunk-output path can also feed independent FFmpeg processes when explicitly used:
 
+Recovery finalization also compares the contiguous uploaded timeline with the
+broadcast's elapsed duration. A partial set of otherwise valid chunks must remain
+incomplete; it must never be published as a short replay for a longer show.
+
 ```
 Master PCM -> Opus / LiveKit (realtime)
            -> libmp3lame 320k CBR -> Icecast-compatible source (optional)

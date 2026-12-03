@@ -22,7 +22,10 @@ import { isTranscriptionConfigured } from './transcriptionGateway.js';
 import { checkFfmpegCapability } from './audioTrimService.js';
 import { reconstructServerRecordingFromSegments } from './serverRecordingReconstruction.js';
 import { savedReplayFileAvailable } from './savedReplayFileVerification.js';
-import { inspectRecoveryChunkTimeline } from './recoveryChunkTimeline.js';
+import {
+  inspectRecoveryChunkTimeline,
+  recoveryTimelineCoversDuration,
+} from './recoveryChunkTimeline.js';
 
 // ---------------------------------------------------------------------------
 // Canonical server replay finalization.
@@ -632,7 +635,16 @@ async function finalizeInner({
   }
   if (!replaySource) {
     const timeline = inspectRecoveryChunkTimeline(chunks);
-    if (!accounted || !timeline.valid) {
+    const startedAt = new Date(broadcast.startedAt || broadcast.startTime || 0).getTime();
+    const endedAt = new Date(broadcast.endedAt || 0).getTime();
+    const expectedDurationSeconds =
+      Number.isFinite(startedAt) && startedAt > 0 &&
+      Number.isFinite(endedAt) && endedAt > startedAt
+        ? (endedAt - startedAt) / 1000
+        : 0;
+    const timelineCoversBroadcast = timeline.valid &&
+      recoveryTimelineCoversDuration(timeline, expectedDurationSeconds);
+    if (!accounted || !timeline.valid || !timelineCoversBroadcast) {
       await Broadcast.updateOne({ _id: broadcastId }, { $set: { replayStatus: 'incomplete' } }).catch(() => null);
       return {
         status: 'incomplete',
@@ -641,9 +653,15 @@ async function finalizeInner({
         expectedChunks: expected,
         missingChunkIndices: missing.slice(0, 50),
         uploadErrors: Number(uploadErrors) || 0,
-        ...(!timeline.valid && accounted
-          ? { reason: timeline.reason, invalidTimelineChunkIndex: timeline.chunkIndex }
-          : {}),
+        ...(timeline.valid && !timelineCoversBroadcast
+          ? {
+              reason: 'recovery-duration-shortfall',
+              expectedDurationSeconds: Math.round(expectedDurationSeconds),
+              recoveredDurationSeconds: Math.round(timeline.durationMs / 1000),
+            }
+          : !timeline.valid && accounted
+            ? { reason: timeline.reason, invalidTimelineChunkIndex: timeline.chunkIndex }
+            : {}),
       };
     }
     // Validate every chunk before the assembly so one corrupt file fails

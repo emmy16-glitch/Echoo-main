@@ -390,17 +390,7 @@ const CreatorStudioBody = () => {
       }
 
       if (status === 'done') {
-        setBackgroundRecordingProgress((current) => ({
-          ...(current || {}),
-          key: detail.key || current?.key,
-          title: detail.title || current?.title || 'Broadcast recording',
-          stage: 'done',
-          percent: 100,
-          completedAt: Date.now(),
-        }));
-        window.setTimeout(() => {
-          setBackgroundRecordingProgress((current) => current?.stage === 'done' ? null : current);
-        }, 4200);
+        setBackgroundRecordingProgress(null);
         return;
       }
 
@@ -787,7 +777,7 @@ const CreatorStudioBody = () => {
 
         {activeNav !== 'Broadcast' && (
           <div className="studio-persistent-recording">
-            <ServerRecordingProgress />
+            <ServerRecordingProgress hideSaved />
           </div>
         )}
         {backgroundRecordingProgress && !['Broadcast', 'Recordings'].includes(activeNav) && (

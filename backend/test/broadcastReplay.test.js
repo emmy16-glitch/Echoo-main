@@ -204,6 +204,36 @@ test('finalize assembles chunks into a real MP3 Audio replay', async () => {
   await fs.rm(localPath, { force: true }).catch(() => null);
 });
 
+test('a short contiguous recovery upload stays incomplete for a long broadcast', async () => {
+  const { broadcast, creatorId } = await makeBroadcast();
+  const bid = String(broadcast._id);
+  const startedAt = new Date(Date.now() - 60 * 60 * 1000);
+  const endedAt = new Date();
+  const chunkDir = path.join(process.cwd(), 'uploads', 'transcript-chunks', bid);
+
+  try {
+    await Broadcast.updateOne(
+      { _id: bid },
+      { $set: { status: 'completed', startedAt, endedAt } },
+    );
+    await storeChunks(bid, creatorId, 1);
+
+    const result = await finalizeBroadcastReplay({
+      broadcastId: bid,
+      creatorId: String(creatorId),
+      expectedChunkCount: 1,
+    });
+
+    assert.equal(result.status, 'incomplete');
+    assert.equal(result.reason, 'recovery-duration-shortfall');
+    assert.equal(result.expectedDurationSeconds, 3600);
+    assert.equal(await Audio.countDocuments({ sourceBroadcast: bid }), 0);
+  } finally {
+    await BroadcastAudioChunk.deleteMany({ broadcastId: bid });
+    await fs.rm(chunkDir, { recursive: true, force: true });
+  }
+});
+
 test('finalize is idempotent across retries', async () => {
   const { broadcast, creatorId } = await makeBroadcast();
   const bid = String(broadcast._id);

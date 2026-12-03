@@ -22,11 +22,9 @@ import {
 // Background recording autosave has two independent outcomes after End Broadcast:
 // 1) reconcile/finalize the canonical server MP3, and
 // 2) optionally save the creator's MP3/WAV device copy from the local master.
-// Web browsers use a server-first UI so one device-choice popup appears only
-// after Echoo confirms the server MP3. Echoo Desktop may save its managed local
-// copy immediately after OFF AIR. The local master uploads only as emergency
-// server recovery if LiveKit Egress/FFmpeg failed. Progress/success/failure is
-// broadcast as `echoo:recording-upload` events.
+// Browser copies use the normal Downloads flow after server verification.
+// Echoo Desktop saves to its managed library. The local master uploads only as
+// emergency server recovery if LiveKit Egress/FFmpeg failed.
 // ---------------------------------------------------------------------------
 
 export const RECORDING_UPLOAD_EVENT = 'echoo:recording-upload';
@@ -56,10 +54,6 @@ export const forgetLocalMaster = (key) => {
 
 const activeUploads = new Map();
 const automaticLocalCopies = new Set();
-
-const notifySaved = (message) => {
-  window.dispatchEvent(new CustomEvent('echoo:toast', { detail: { message, type: 'success' } }));
-};
 
 // Server error codes mapped to creator-safe language. Raw backend text is
 // never surfaced; every recovery code gets plain language.
@@ -131,9 +125,9 @@ export const prepareEndBroadcastDeviceSave = ({ broadcast } = {}) => {
   const preferences = getRecordingDevicePreferences();
   if (!preferences.decided || !preferences.autoSave) return null;
 
-  // Browser users should see one clear flow: Echoo finishes the server MP3
-  // first, then the post-save banner asks whether to download MP3 or WAV.
-  // Only the packaged desktop app keeps true background auto-save behavior.
+  // Browsers start a normal Downloads-flow copy after server verification;
+  // they cannot select a destination silently through the File System API.
+  // The packaged desktop app can save directly to its managed library.
   if (typeof window !== 'undefined' && window.echooDesktop?.isDesktop !== true) {
     return null;
   }
@@ -284,7 +278,7 @@ const startAutosaveLive = async ({
           error: error?.message || String(error),
           format: preferences.format,
         }));
-        if (localCopy?.saved) automaticLocalCopies.add(key);
+        if (localCopy?.saved || localCopy?.downloadStarted) automaticLocalCopies.add(key);
       } else if (!preferences.autoSave) {
         localCopy = { saved: false, skipped: 'device-copy-disabled' };
       }
@@ -457,11 +451,48 @@ const startAutosaveLive = async ({
           window.dispatchEvent(new CustomEvent('echoo:creator-audio-changed'));
           window.dispatchEvent(new CustomEvent('echoo:creator-state-changed'));
           emit({ status: 'done', key, title, audioId, localCopy, format: 'mp3' });
-          notifySaved(`“${title}” is saved to this device and Echoo Recordings.`);
           return { audioId, title, duplicate: Boolean(replay.duplicate), localCopy };
         }
 
-        if (deferBrowserDeviceChoice && recording.blob?.size && !skipDeviceSave && (!preferences.decided || preferences.autoSave)) {
+        if (
+          deferBrowserDeviceChoice &&
+          recording.blob?.size &&
+          !skipDeviceSave &&
+          preferences.autoSave &&
+          !localCopyAttempted
+        ) {
+          localCopyAttempted = true;
+          emit({ status: 'device-saving', key, title, format: preferences.format });
+          localCopy = await saveAutomaticLocalCopy({
+            blob: recording.blob,
+            title,
+            audioId,
+            format: preferences.format,
+            channelName,
+            startedAt,
+            onProgress: ({ percent }) => {
+              emit({
+                status: 'device-progress',
+                key,
+                title,
+                format: preferences.format,
+                percent,
+              });
+            },
+          }).catch((copyError) => ({
+            saved: false,
+            error: copyError?.message || String(copyError),
+            format: preferences.format,
+          }));
+          if (localCopy?.saved || localCopy?.downloadStarted) automaticLocalCopies.add(key);
+        }
+
+        if (
+          deferBrowserDeviceChoice &&
+          recording.blob?.size &&
+          !skipDeviceSave &&
+          !preferences.decided
+        ) {
           rememberLocalMaster(`device-choice:${key}`, {
             blob: recording.blob,
             title,
@@ -495,7 +526,6 @@ const startAutosaveLive = async ({
             recoveryFormats: availableLocalFormats(recording),
             message: 'Your recording is already saved in Echoo. Choose MP3 or WAV only if you also want a copy on this device.',
           });
-          notifySaved(`“${title}” saved safely to Echoo as MP3.`);
           return {
             audioId,
             title,
@@ -529,7 +559,6 @@ const startAutosaveLive = async ({
             startedAt,
             serverFormat: 'mp3',
           });
-          notifySaved(`“${title}” saved safely to Echoo as MP3. Choose how this device should keep future copies.`);
           return { audioId, title, duplicate: Boolean(replay.duplicate), needsDeviceChoice: true };
         }
 
@@ -560,6 +589,7 @@ const startAutosaveLive = async ({
         const deviceSatisfied =
           !currentPreferences.autoSave ||
           localCopy?.saved ||
+          localCopy?.downloadStarted ||
           automaticLocalCopies.has(key);
 
         if (!deviceSatisfied) {
@@ -591,7 +621,6 @@ const startAutosaveLive = async ({
             localCopy,
             serverReady: true,
           });
-          notifySaved(`“${title}” is safe in Echoo Recordings. The device copy still needs attention.`);
           return {
             audioId,
             title,
@@ -609,9 +638,6 @@ const startAutosaveLive = async ({
         window.dispatchEvent(new CustomEvent('echoo:creator-audio-changed'));
         window.dispatchEvent(new CustomEvent('echoo:creator-state-changed'));
         emit({ status: 'done', key, title, audioId, localCopy, format: 'mp3' });
-        notifySaved(localCopy?.saved
-          ? `“${title}” saved to this device and Echoo Recordings.`
-          : `“${title}” saved to Echoo Recordings.`);
         return { audioId, title, duplicate: Boolean(replay.duplicate), localCopy };
       }
 
@@ -630,6 +656,37 @@ const startAutosaveLive = async ({
       // The local master is authoritative recovery whenever the server is not
       // ready. A successful device copy stays successful; server retry is a
       // separate concern and never deletes that local file/master.
+      if (
+        deferBrowserDeviceChoice &&
+        !localCopyAttempted &&
+        !skipDeviceSave &&
+        preferences.autoSave &&
+        recording?.blob?.size
+      ) {
+        localCopyAttempted = true;
+        emit({ status: 'device-saving', key, title, format: preferences.format });
+        localCopy = await saveAutomaticLocalCopy({
+          blob: recording.blob,
+          title,
+          format: preferences.format,
+          channelName,
+          startedAt,
+          onProgress: ({ percent }) => {
+            emit({
+              status: 'device-progress',
+              key,
+              title,
+              format: preferences.format,
+              percent,
+            });
+          },
+        }).catch((copyError) => ({
+          saved: false,
+          error: copyError?.message || String(copyError),
+          format: preferences.format,
+        }));
+        if (localCopy?.saved || localCopy?.downloadStarted) automaticLocalCopies.add(key);
+      }
       rememberPendingMaster({
         key,
         recording,
@@ -639,9 +696,9 @@ const startAutosaveLive = async ({
         localCopy,
       });
 
-      const localSaved = Boolean(localCopy?.saved);
+      const localSaved = Boolean(localCopy?.saved || localCopy?.downloadStarted);
       const message = localSaved
-        ? `A ${String(localCopy.format || preferences.format || 'recording').toUpperCase()} copy was saved to this device. Echoo is still finishing the saved recording; you can retry it separately.`
+        ? `A ${String(localCopy.format || preferences.format || 'recording').toUpperCase()} download was started. Echoo is still finishing the saved recording; you can retry it separately.`
         : friendlyRecoveryMessage(error);
 
       emit({
@@ -812,11 +869,6 @@ export const completeDeviceCopyChoice = async (key, format = 'mp3') => {
     preferredFormat: preferences.format,
     format: preferences.format,
   });
-  if (pending.serverReady === true) {
-    notifySaved(localCopy?.saved
-      ? `“${pending.title}” saved to this device.`
-      : `“${pending.title}” will stay on Echoo only.`);
-  }
   return { audioId: pending.audioId || null, localCopy, preferences };
 };
 
@@ -894,7 +946,6 @@ export const saveRecoveryCopy = async (key, requestedFormat = '') => {
         localCopy: pending.localCopy,
         format: 'mp3',
       });
-      notifySaved(`“${pending.title || broadcast?.title || 'Recording'}” saved to Echoo and this device.`);
     } else {
       // Server is still pending or its file disappeared after initial success.
       // A successful device copy is not proof that the Echoo replay survived.

@@ -55,7 +55,7 @@ test('persistent recording progress survives navigation, refresh and network fai
 test('server recording notification is not shown on the Broadcast workspace', async () => {
   const studio = await read('../Components/CreatorStudio/CreatorStudio.jsx');
   assert.match(studio, /activeNav !== 'Broadcast' && \(/);
-  assert.doesNotMatch(studio, /studio-persistent-recording is-live-workspace/);
+  assert.match(studio, /<ServerRecordingProgress hideSaved \/>/);
 });
 
 test('a linked replay must be physically verified before deleting OPFS recovery', async () => {

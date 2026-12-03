@@ -2,10 +2,9 @@ import { accountStorageKey } from './accountStorage.js';
 const STORAGE_KEY = 'echooRecordingDevicePreferencesV1';
 
 export const DEFAULT_RECORDING_DEVICE_PREFERENCES = Object.freeze({
-  // Device exports require an explicit choice. Server save and OPFS recovery
-  // remain mandatory and independent of this preference.
-  decided: false,
-  autoSave: false,
+  // Browsers use their normal Downloads flow; desktop uses its managed library.
+  decided: true,
+  autoSave: true,
   format: 'mp3',
 });
 

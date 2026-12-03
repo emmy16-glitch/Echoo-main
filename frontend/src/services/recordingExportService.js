@@ -540,17 +540,46 @@ export const saveAutomaticLocalCopy = async ({
     }
   }
 
-  // Only Echoo Desktop can prove a background save completed. Browsers may
-  // block async downloads/share sheets once the End Broadcast click gesture
-  // has expired, so keep the OPFS master and ask for one explicit tap instead
-  // of falsely reporting success.
   if (!isDesktopBridge()) {
+    const filename = buildRecordingFilename({
+      title,
+      channelName,
+      startedAt,
+      format: choice,
+    });
+
+    if (choice === 'mp3' && audioId) {
+      return startServerRecordingBrowserDownload({ audioId, filename });
+    }
+
+    let bytes = blob;
+    let encodedLocal = null;
+    if (choice === 'wav') {
+      if (!isWavMaster(blob)) {
+        throw new Error('The WAV master is not available for this device copy.');
+      }
+    } else if (isWavMaster(blob)) {
+      encodedLocal = await createLocalMp3(blob, { onProgress });
+      bytes = encodedLocal.blob;
+    } else {
+      throw new Error('A local WAV master is required for this MP3 device copy.');
+    }
+
+    if (!bytes?.size) {
+      throw new Error('The completed device-copy file is empty.');
+    }
+
+    await downloadViaAnchor(bytes, filename);
+    scheduleEncodedCleanup(encodedLocal);
     return {
       saved: false,
-      skipped: 'browser-user-gesture-required',
-      requiresUserGesture: true,
-      cancelled: reserved?.mode === 'cancelled',
+      downloadStarted: true,
+      unverifiedDownload: true,
+      filename,
       format: choice,
+      source: choice === 'wav' ? 'local-master' : 'local-wav-encode',
+      destination: 'browser-downloads',
+      deviceKind: isLikelyPc() ? 'computer' : 'mobile',
     };
   }
 
