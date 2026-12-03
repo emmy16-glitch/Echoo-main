@@ -153,9 +153,9 @@ test('missing linked replay is reconstructed only after the broadcast ended', as
   const worker = await fs.readFile(new URL('../src/services/broadcastProcessingService.js', import.meta.url), 'utf8');
   const handler = await fs.readFile(new URL('../src/controllers/broadcastRecordingProgressController.js', import.meta.url), 'utf8');
   assert.match(worker, /restoreLinkedRecordingIfMissing\(broadcast\)/);
-  assert.match(worker, /reconstructServerRecordingFromSegments\(\{/);
-  assert.match(worker, /audio\.fileSize = restored\.size/);
-  assert.match(worker, /await audio\.save\(\)/);
+  assert.match(worker, /if \(!\['completed', 'failed'\]\.includes\(broadcast\.status\)\)/);
+  assert.match(worker, /const replay = await finalizeBroadcastReplay\(\{/);
+  assert.match(worker, /broadcast\.replayAudioId = replay\.audioId/);
   assert.match(handler, /REPLAY_REQUIRES_RECOVERY/);
   assert.match(handler, /retryRecordingFinalization\(broadcast\._id, \{ repairMissing \}\)/);
 });

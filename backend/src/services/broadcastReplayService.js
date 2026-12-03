@@ -9,6 +9,7 @@ import Broadcast from '../models/Broadcast.js';
 import User from '../models/User.js';
 import Station from '../models/Station.js';
 import BroadcastAudioChunk from '../models/BroadcastAudioChunk.js';
+import BroadcastProcessingJob from '../models/BroadcastProcessingJob.js';
 import {
   getReplayOutputFile,
   pcmFromWavChunk,
@@ -171,6 +172,56 @@ const linkCanonicalReplay = async (broadcastId, audioId, replaySource = '') => {
     } }
   );
   if (!result.matchedCount) throw new Error('Replay could not be durably linked to its broadcast. Recovery files retained.');
+};
+
+// A configured cloud archive is a durability requirement. Keep the local
+// recording and retry the processing job until both upload and DB commit pass.
+const ensureReplayArchived = async (audio, broadcastId) => {
+  if (!isCloudArchiveEnabled() || (audio.storage === 'cloud' && audio.cloudKey)) return;
+  try {
+    const { objectKey, url } = await uploadToObjectStorage(
+      path.join(AUDIO_UPLOAD_DIR, audio.filename), audio.filename, audio.mimeType,
+    );
+    const archived = await Audio.updateOne({ _id: audio._id, isDeleted: false }, { $set: {
+      storage: 'cloud', cloudKey: objectKey,
+      cloudUrl: isCloudBucketPublic() ? url : null,
+    } });
+    if (!archived.matchedCount) throw new Error('Replay archive could not be linked');
+    audio.storage = 'cloud';
+    audio.cloudKey = objectKey;
+  } catch {
+    // Also cover retries initiated after an earlier finalization job finished.
+    // Do not reset a job currently owned by a processing worker.
+    await BroadcastProcessingJob.updateOne(
+      { broadcastId, jobType: 'audio_finalization', chunkId: null },
+      { $setOnInsert: { broadcastId, jobType: 'audio_finalization', chunkId: null,
+        status: 'queued', availableAt: new Date() } },
+      { upsert: true },
+    ).catch(() => null);
+    await BroadcastProcessingJob.updateOne(
+      { broadcastId, jobType: 'audio_finalization', chunkId: null, status: { $in: ['failed', 'completed'] } },
+      { $set: { status: 'queued', availableAt: new Date(), completedAt: null,
+        attempts: 0, error: 'Retrying replay cloud archive' } },
+    ).catch(() => null);
+    throw Object.assign(new Error('Replay cloud archive pending; local recording and recovery files retained.'), {
+      code: 'REPLAY_ARCHIVE_PENDING', retryable: true, waiting: true,
+    });
+  }
+};
+
+const cleanupReplaySources = async (broadcastId, chunks) => {
+  // Transcription owns its input files while configured.
+  if (!isTranscriptionConfigured()) {
+    const sources = chunks || await BroadcastAudioChunk.find({ broadcastId });
+    await BroadcastAudioChunk.deleteMany({ broadcastId }).catch(() => null);
+    for (const chunk of sources) {
+      if (chunk?.filePath) await fs.rm(chunk.filePath, { force: true }).catch(() => null);
+    }
+    const chunkDir = path.join(process.cwd(), 'uploads', 'transcript-chunks', String(broadcastId));
+    await fs.rm(chunkDir, { recursive: true, force: true }).catch(() => null);
+  }
+  const replayFile = getReplayOutputFile(broadcastId);
+  if (replayFile) await fs.rm(replayFile.path, { force: true }).catch(() => null);
 };
 
 const fileExists = async (filePath) => {
@@ -423,7 +474,7 @@ async function finalizeInner({
   // Fetch and authorize the broadcast before trusting any idempotent replay.
   // A stale Audio ID must never bypass this check or count as durable media.
   const broadcast = await Broadcast.findOne({ _id: broadcastId, isDeleted: false })
-    .select('_id creator station title description status replayAudio replayAudioId replayStatus startedAt startTime endedAt serverRecording.status serverRecording.startedAt serverRecording.endedAt serverRecording.pcmBytes serverRecording.fileBytes serverRecording.segments');
+    .select('_id creator station title description coverArt status replayAudio replayAudioId replayStatus startedAt startTime endedAt serverRecording.status serverRecording.startedAt serverRecording.endedAt serverRecording.pcmBytes serverRecording.fileBytes serverRecording.segments');
   if (!broadcast) {
     const error = new Error('Broadcast not found.');
     error.status = 404;
@@ -449,7 +500,9 @@ async function finalizeInner({
     : null);
   if (existing) {
     if (await savedReplayFileAvailable(existing)) {
+      await ensureReplayArchived(existing, broadcastId);
       await linkCanonicalReplay(broadcastId, existing._id);
+      await cleanupReplaySources(broadcastId);
       return { status: 'ready', audioId: String(existing._id), duplicate: true };
     }
     await Broadcast.updateOne(
@@ -461,14 +514,10 @@ async function finalizeInner({
         'assetStatus.audio': 'processing',
       } },
     );
-    // A post-broadcast worker can reconstruct from sealed segments. Browser
-    // OPFS and existing WAV chunks remain available if storage is still down.
-    return {
-      status: 'incomplete', audioId: null, duplicate: true,
-      reason: 'linked-replay-file-unavailable',
-    };
+    // Continue through the same validated recovery sources used for a new
+    // replay. Repair this Audio identity instead of creating a duplicate row.
   }
-  if (linkedId) {
+  if (linkedId && !existing) {
     await Broadcast.updateOne(
       { _id: broadcastId, isDeleted: false },
       { $set: { replayStatus: 'incomplete', 'assetStatus.audio': 'processing' } },
@@ -509,6 +558,10 @@ async function finalizeInner({
     !['live', 'starting', 'ending'].includes(String(broadcast.status || ''));
 
   if (!chunks.length && !streamFileLooksOwned && !canReconstructSegments) {
+    if (existing) return {
+      status: 'incomplete', audioId: null, duplicate: true,
+      reason: 'linked-replay-file-unavailable',
+    };
     const interruptedServerFile = replayBytes > 0;
     await Broadcast.updateOne(
       { _id: broadcastId },
@@ -756,37 +809,62 @@ async function finalizeInner({
   });
   let audio = null;
   try {
-    audio = await Audio.create({
-      title,
-      description: String(broadcast.description || '').slice(0, 2000),
-      artist: broadcastCreatorId,
-      sourceBroadcast: broadcast._id,
-      // Keep the flyer that belongs to this service on its saved replay.
-      ...(broadcast.coverArt ? { coverArt: broadcast.coverArt, coverArtMode: 'uploaded' } : {}),
+    const media = {
       filename,
       fileUrl: `/uploads/audio/${filename}`,
       originalName: humanFilename,
       fileSize: stat.size,
-      fileKey,
       mimeType,
       duration,
-      genre: 'Other',
-      tags: [
-        'live-recording', 'broadcast',
-        fallbackToWav ? 'server-wav-fallback' : 'server-mp3',
-        ...(replaySource === 'server-segments' ? ['reconstructed-server-segments'] : []),
-      ],
-      isPublic: false,
-      visibility: 'private',
-      publicationStatus: 'draft',
       storage: 'local',
-    });
+      cloudKey: null,
+      cloudUrl: null,
+      ...(broadcast.coverArt ? { coverArt: broadcast.coverArt, coverArtMode: 'uploaded' } : {}),
+    };
+    if (existing) {
+      // Compare the previous media identity so another process cannot replace
+      // a replay that a concurrent repair has already committed.
+      audio = await Audio.findOneAndUpdate(
+        creatorOwnedReplayQuery(broadcastCreatorId, {
+          _id: existing._id, filename: existing.filename, fileSize: existing.fileSize,
+        }),
+        { $set: media },
+        { new: true, runValidators: true },
+      );
+      if (!audio) {
+        const winner = await Audio.findOne(creatorOwnedReplayQuery(broadcastCreatorId, { _id: existing._id }));
+        if (!await savedReplayFileAvailable(winner)) throw new Error('Concurrent replay repair pending; recovery files retained.');
+        await ensureReplayArchived(winner, broadcastId);
+        await linkCanonicalReplay(broadcastId, winner._id);
+        await fs.rm(finalPath, { force: true }).catch(() => null);
+        return { status: 'ready', audioId: String(winner._id), duplicate: true };
+      }
+    } else {
+      audio = await Audio.create({
+        title,
+        description: String(broadcast.description || '').slice(0, 2000),
+        artist: broadcastCreatorId,
+        sourceBroadcast: broadcast._id,
+        fileKey,
+        genre: 'Other',
+        tags: [
+          'live-recording', 'broadcast',
+          fallbackToWav ? 'server-wav-fallback' : 'server-mp3',
+          ...(replaySource === 'server-segments' ? ['reconstructed-server-segments'] : []),
+        ],
+        isPublic: false,
+        visibility: 'private',
+        publicationStatus: 'draft',
+        ...media,
+      });
+    }
   } catch (error) {
     if (error?.code === 11000) {
       const winner = await Audio.findOne({ fileKey })
         .select('_id filename fileSize mimeType storage cloudKey isDeleted');
       if (winner && await savedReplayFileAvailable(winner)) {
         await fs.rm(finalPath, { force: true }).catch(() => null);
+        await ensureReplayArchived(winner, broadcastId);
         await linkCanonicalReplay(broadcastId, winner._id);
         return { status: 'ready', audioId: String(winner._id), duplicate: true };
       }
@@ -806,37 +884,12 @@ async function finalizeInner({
   // the existing Audio document is reconciled on the next job attempt.
   await linkCanonicalReplay(broadcastId, audio._id, replaySource);
 
-  // Optional cloud archive reuses the standard pipeline (private buckets via
-  // signed URLs, no public base required). Failures keep the local MP3.
-  let cloudKey = null;
-  if (isCloudArchiveEnabled()) {
-    try {
-      const { objectKey } = await uploadToObjectStorage(finalPath, filename, mimeType);
-      cloudKey = objectKey;
-      audio.storage = 'cloud';
-      audio.cloudKey = objectKey;
-      if (!isCloudBucketPublic()) audio.cloudUrl = null;
-      await audio.save();
-      // Live broadcasts always retain a server-side replay when cloud upload
-      // succeeds. Do not let remote archive availability become a single
-      // dependency for recovering the creator's recorded programme.
-    } catch (error) {
-      console.warn('[Echoo Replay] cloud archive failed; local replay kept:', error?.message || error);
-    }
-  }
+  await ensureReplayArchived(audio, broadcastId);
 
   // Chunk lifecycle: transcription owns chunk files while it is configured
   // (it consumes them itself). Only unconfigured deployments clean up here,
   // and only after the canonical MP3 is persisted above.
-  if (!isTranscriptionConfigured()) {
-    await BroadcastAudioChunk.deleteMany({ broadcastId }).catch(() => null);
-    for (const chunk of chunks) {
-      if (chunk?.filePath) await fs.rm(chunk.filePath, { force: true }).catch(() => null);
-    }
-    const chunkDir = path.join(process.cwd(), 'uploads', 'transcript-chunks', String(broadcastId));
-    await fs.rm(chunkDir, { recursive: true, force: true }).catch(() => null);
-  }
-  if (replayFile) await fs.rm(replayFile.path, { force: true }).catch(() => null);
+  await cleanupReplaySources(broadcastId, chunks);
 
   return {
     status: 'ready',
@@ -844,7 +897,7 @@ async function finalizeInner({
     duplicate: false,
     source: replaySource,
     format: extension,
-    cloud: Boolean(cloudKey),
+    cloud: Boolean(audio.cloudKey),
   };
 }
 

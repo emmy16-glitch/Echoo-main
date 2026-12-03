@@ -7,8 +7,10 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 
 import Audio from '../src/models/Audio.js';
 import { recoverBroadcastForReplay } from '../src/services/broadcastRecoveryService.js';
+import { restoreLinkedRecordingIfMissing } from '../src/services/broadcastProcessingService.js';
 import Broadcast from '../src/models/Broadcast.js';
 import BroadcastAudioChunk from '../src/models/BroadcastAudioChunk.js';
+import BroadcastProcessingJob from '../src/models/BroadcastProcessingJob.js';
 import {
   finalizeBroadcastReplay,
   isRealMp3Bytes,
@@ -176,6 +178,8 @@ test('duration fallback uses s16le server PCM rather than encoded MP3 byte size'
 test('finalize assembles chunks into a real MP3 Audio replay', async () => {
   const { broadcast, creatorId } = await makeBroadcast();
   const bid = String(broadcast._id);
+  const coverArt = '/uploads/images/replay-qa-flyer.jpg';
+  await Broadcast.updateOne({ _id: bid }, { $set: { coverArt } });
   await storeChunks(bid, creatorId, 3);
 
   const result = await finalizeBroadcastReplay({ broadcastId: bid, creatorId: String(creatorId), expectedChunkCount: 3, uploadErrors: 0 });
@@ -192,6 +196,8 @@ test('finalize assembles chunks into a real MP3 Audio replay', async () => {
   assert.ok(audio.fileSize > 1000);
   assert.ok(Number(audio.duration) > 0);
   assert.equal(audio.storage, 'local');
+  assert.equal(audio.coverArt, coverArt);
+  assert.equal(audio.coverArtMode, 'uploaded');
 
   const localPath = path.join(process.cwd(), 'uploads', 'audio', String(audio.filename));
   const bytes = await fs.readFile(localPath);
@@ -202,6 +208,93 @@ test('finalize assembles chunks into a real MP3 Audio replay', async () => {
   assert.equal(await fs.stat(chunkDir).then(() => true).catch(() => false), false);
 
   await fs.rm(localPath, { force: true }).catch(() => null);
+});
+
+test('the worker repairs a missing linked replay from WAV chunks without changing its identity', async () => {
+  const { broadcast, creatorId } = await makeBroadcast();
+  const bid = String(broadcast._id);
+  await storeChunks(bid, creatorId, 2);
+  const first = await finalizeBroadcastReplay({ broadcastId: bid, creatorId, expectedChunkCount: 2 });
+  const original = await Audio.findById(first.audioId);
+  const originalPath = path.join(process.cwd(), 'uploads', 'audio', original.filename);
+  let repairedPath;
+  try {
+    await fs.rm(originalPath, { force: true });
+    await Audio.updateOne({ _id: original._id }, { $set: { title: 'Creator edited title', visibility: 'followers' } });
+    await Broadcast.updateOne({ _id: bid }, { $set: { status: 'completed', qualityChunkCount: 2 } });
+    await storeChunks(bid, creatorId, 2);
+    assert.equal(await restoreLinkedRecordingIfMissing(await Broadcast.findById(bid)), true);
+    const repaired = await Audio.findById(original._id);
+    repairedPath = path.join(process.cwd(), 'uploads', 'audio', repaired.filename);
+    assert.notEqual(repaired.filename, original.filename);
+    assert.equal(repaired.title, 'Creator edited title');
+    assert.equal(repaired.visibility, 'followers');
+    assert.equal(await Audio.countDocuments({ fileKey: `replay-${bid}` }), 1);
+    assert.equal(isRealMp3Bytes((await fs.readFile(repairedPath)).subarray(0, 4)), true);
+    assert.equal(String((await Broadcast.findById(bid)).replayAudioId), first.audioId);
+  } finally {
+    if (repairedPath) await fs.rm(repairedPath, { force: true });
+    await fs.rm(originalPath, { force: true });
+    await fs.rm(path.join(process.cwd(), 'uploads', 'transcript-chunks', bid), { recursive: true, force: true });
+    await BroadcastAudioChunk.deleteMany({ broadcastId: bid });
+  }
+});
+
+test('cloud failure keeps local audio and chunks, and the worker retries the archive', async (t) => {
+  const { S3Client } = await import('@aws-sdk/client-s3');
+  const { broadcast, creatorId } = await makeBroadcast();
+  const bid = String(broadcast._id);
+  await Broadcast.updateOne({ _id: bid }, { $set: { status: 'completed', qualityChunkCount: 2 } });
+  await storeChunks(bid, creatorId, 2);
+  const env = {
+    AUDIO_STORAGE_PROVIDER: 's3', AUDIO_S3_ENDPOINT: 'https://archive.invalid',
+    AUDIO_S3_REGION: 'auto', AUDIO_S3_BUCKET: 'test-bucket',
+    AUDIO_S3_ACCESS_KEY_ID: 'test-key', AUDIO_S3_SECRET_ACCESS_KEY: 'test-secret',
+    AUDIO_S3_BUCKET_PUBLIC: 'false',
+  };
+  const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  let attempts = 0;
+  let localPath;
+  const send = t.mock.method(S3Client.prototype, 'send', async (command) => {
+    attempts += 1;
+    // Consume the stream even when simulating provider failure; never use a real bucket.
+    for await (const _chunk of command.input.Body) { /* drain */ }
+    if (attempts === 1) throw new Error('simulated temporary object storage outage');
+    return {};
+  });
+  try {
+    await assert.rejects(
+      finalizeBroadcastReplay({ broadcastId: bid, creatorId, expectedChunkCount: 2 }),
+      error => error.code === 'REPLAY_ARCHIVE_PENDING' && error.waiting && error.retryable,
+    );
+    const audio = await Audio.findOne({ fileKey: `replay-${bid}` });
+    assert(audio);
+    localPath = path.join(process.cwd(), 'uploads', 'audio', audio.filename);
+    assert((await fs.stat(localPath)).size > 0);
+    assert.equal(await BroadcastAudioChunk.countDocuments({ broadcastId: bid }), 2);
+    assert.equal(audio.storage, 'local');
+    assert.equal((await BroadcastProcessingJob.findOne({ broadcastId: bid, jobType: 'audio_finalization' })).status, 'queued');
+    assert.equal(await restoreLinkedRecordingIfMissing(await Broadcast.findById(bid)), true);
+    const archived = await Audio.findById(audio._id);
+    assert.equal(archived.storage, 'cloud');
+    assert.equal(archived.cloudUrl, null);
+    assert(archived.cloudKey.endsWith(audio.filename));
+    assert.equal(attempts, 2);
+    assert.equal(await BroadcastAudioChunk.countDocuments({ broadcastId: bid }), 0);
+    await finalizeBroadcastReplay({ broadcastId: bid, creatorId });
+    assert.equal(attempts, 2, 'already archived replays must not upload again');
+    assert.equal(await Audio.countDocuments({ fileKey: `replay-${bid}` }), 1);
+  } finally {
+    send.mock.restore();
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    if (localPath) await fs.rm(localPath, { force: true });
+    await fs.rm(path.join(process.cwd(), 'uploads', 'transcript-chunks', bid), { recursive: true, force: true });
+    await BroadcastAudioChunk.deleteMany({ broadcastId: bid });
+  }
 });
 
 test('a short contiguous recovery upload stays incomplete for a long broadcast', async () => {

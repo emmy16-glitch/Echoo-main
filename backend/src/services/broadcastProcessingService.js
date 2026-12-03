@@ -1,9 +1,4 @@
 import Broadcast from '../models/Broadcast.js';
-import Audio from '../models/Audio.js';
-import fs from 'node:fs/promises';
-import path from 'node:path';
-import { reconstructServerRecordingFromSegments } from './serverRecordingReconstruction.js';
-import { savedReplayFileAvailable } from './savedReplayFileVerification.js';
 import BroadcastProcessingJob from '../models/BroadcastProcessingJob.js';
 import BroadcastAudioChunk from '../models/BroadcastAudioChunk.js';
 import Notification from '../models/Notification.js';
@@ -81,46 +76,25 @@ export async function enqueueBroadcastProcessing(broadcastId, { transcriptionEna
   await emitProcessing(broadcastId);
 }
 
-// Recover an already-linked private replay whose physical MP3 vanished after
-// a storage event. An existing Audio row is not proof that playable bytes
-// survived; this repair runs only in the post-broadcast processing worker.
+// Linked and new recordings share recovery, ownership and cloud durability
+// checks. In particular, a linked local replay must still retry cloud uploads.
 export async function restoreLinkedRecordingIfMissing(broadcast) {
   const id = broadcast.replayAudioId || broadcast.replayAudio;
   if (!id) return false;
-  const audio = await Audio.findById(id);
-  if (!audio || audio.isDeleted) throw waiting('Waiting for missing audio record recovery');
-  if (await savedReplayFileAvailable(audio)) return true;
-  const name = path.basename(String(audio.filename || ''));
-  if (!name || !/^replay-[a-f0-9]{24}(?:-[a-f0-9-]+)?\.mp3$/i.test(name)) {
-    throw waiting('Replay storage needs recovery; cannot safely restore an unexpected filename');
+  if (!['completed', 'failed'].includes(broadcast.status)) {
+    throw waiting('Waiting for the broadcast to end before repairing its replay');
   }
-  const destination = path.join(process.cwd(), 'uploads', 'audio', name);
-  const state = broadcast.serverRecording?.segments;
-  if (!state?.attemptId || !['completed', 'failed'].includes(broadcast.status)) {
-    throw waiting('Saved MP3 unavailable; server backup is required for recovery');
-  }
-  const start = new Date(broadcast.serverRecording?.startedAt || broadcast.startedAt || 0).getTime();
-  const ended = new Date(broadcast.endedAt || broadcast.serverRecording?.endedAt || 0).getTime();
-  const expectedDurationSeconds = start > 0 && ended > start ? (ended - start) / 1000 : 0;
-  const rebuilt = await reconstructServerRecordingFromSegments({
-    broadcastId: String(broadcast._id), attemptId: state.attemptId,
-    segmentStatus: state.status, completedSegments: state.completedSegments,
-    segmentSeconds: state.segmentSeconds || 600,
-    expectedDurationSeconds, outputPath: destination,
+  const replay = await finalizeBroadcastReplay({
+    broadcastId: String(broadcast._id),
+    creatorId: String(broadcast.creator || ''),
+    expectedChunkCount: Number(broadcast.qualityChunkCount) || 0,
+    uploadErrors: Number(broadcast.qualityChunkUploadErrors) || 0,
   });
-  if (rebuilt.status !== 'ready') {
-    throw waiting('Saved replay missing; backup reconstruction requires more audio: ' +
-      String(rebuilt.reason || 'incomplete'));
+  if (replay?.status !== 'ready' || !replay.audioId) {
+    throw waiting('Saved replay recovery pending: ' + String(replay?.reason || replay?.status || 'incomplete'));
   }
-  const restored = await fs.stat(destination);
-  audio.fileSize = restored.size;
-  audio.duration = rebuilt.duration;
-  await audio.save();
-  await Broadcast.updateOne({ _id: broadcast._id }, {
-    $set: { replayStatus: 'ready',
-      'serverRecording.segments.recoveryStatus': 'ready',
-      'serverRecording.segments.recoveryError': null },
-  });
+  broadcast.replayAudio = replay.audioId;
+  broadcast.replayAudioId = replay.audioId;
   return true;
 }
 
